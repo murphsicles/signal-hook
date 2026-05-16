@@ -1,0 +1,10 @@
+[package]
+name = "@sys/signal-hook"
+version = "0.3.17"
+edition = "2026"
+authors = ["The Zeta Foundation <team@z-lang.org>"]
+description = "Unix signal handling for Zeta — register handlers for SIGINT, SIGTERM, SIGHUP and more"
+license = "MIT"
+repository = "https://github.com/murphsicles/signal-hook"
+keywords = ["signal", "unix", "sigint", "sigterm", "handler"]
+categories = ["system::signals"]

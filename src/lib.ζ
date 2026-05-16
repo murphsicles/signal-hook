@@ -1,0 +1,215 @@
+// @sys/signal-hook — Unix signal handling for Zeta
+//
+// Provides a safe, ergonomic API for registering signal handlers.
+// Maps to the Zeta runtime's signal handler registration infrastructure.
+//
+// Supported signals: SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2, SIGQUIT,
+// SIGPIPE, SIGALRM, SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP.
+
+const std = @import("std");
+
+// ── Signal ──────────────────────────────────────────────────────────────────
+
+/// A Unix signal identifier.
+pub const Signal = enum(u32) {
+    sighup = 1,
+    sigint = 2,
+    sigquit = 3,
+    sigill = 4,
+    sigtrap = 5,
+    sigabrt = 6,
+    sigbus = 7,
+    sigfpe = 8,
+    sigkill = 9,
+    sigusr1 = 10,
+    sigsegv = 11,
+    sigusr2 = 12,
+    sigpipe = 13,
+    sigalrm = 14,
+    sigterm = 15,
+    sigchld = 17,
+    sigcont = 18,
+    sigstop = 19,
+    sigtstp = 20,
+
+    /// Return the raw OS signal number.
+    pub fn raw(self: Signal) u32 {
+        return @intFromEnum(self);
+    }
+
+    /// Return the human-readable name (without the SIG prefix, lowercase).
+    pub fn name(self: Signal) []const u8 {
+        return switch (self) {
+            .sighup => "hup",
+            .sigint => "int",
+            .sigquit => "quit",
+            .sigill => "ill",
+            .sigtrap => "trap",
+            .sigabrt => "abrt",
+            .sigbus => "bus",
+            .sigfpe => "fpe",
+            .sigkill => "kill",
+            .sigusr1 => "usr1",
+            .sigsegv => "segv",
+            .sigusr2 => "usr2",
+            .sigpipe => "pipe",
+            .sigalrm => "alrm",
+            .sigterm => "term",
+            .sigchld => "chld",
+            .sigcont => "cont",
+            .sigstop => "stop",
+            .sigtstp => "tstp",
+        };
+    }
+};
+
+// ── SignalHandlerId ─────────────────────────────────────────────────────────
+
+/// An opaque handle representing a registered signal handler.
+///
+/// Can be used to unregister a specific handler later via `SignalHandlerId.unregister()`.
+pub const SignalHandlerId = struct {
+    id: u64,
+
+    /// Unregister this specific signal handler.
+    ///
+    /// Once unregistered, the handler will no longer be invoked for previously
+    /// registered signals. Safe to call multiple times (second call is a no-op).
+    pub fn unregister(self: SignalHandlerId) void {
+        _ = std.sys.host_signal_unregister(self.id) catch {};
+    }
+};
+
+// ── Flag-based handler (signal-hook::flag) ──────────────────────────────────
+
+/// A simple, re-usable flag-based signal handler namespace.
+///
+/// This mirrors the `signal_hook::flag` module. The typical pattern:
+///
+/// ```
+/// const flag = try signal_hook.flag.register(.sigint);
+/// defer flag.unregister();
+///
+/// while (!flag.isSet()) {
+///     std.time.sleep(100 * std.time.ns_per_ms);
+/// }
+///
+/// std.log.info("got SIGINT, shutting down", .{});
+/// ```
+pub const flag = struct {
+    /// Register a signal and return a `SignalFlag` that can be polled.
+    ///
+    /// When the signal fires, the flag is atomically set to `true`.
+    /// This is the simplest and safest way to handle signals.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SignalError.Unsupported` if the platform doesn't support
+    /// signal handling. Returns `SignalError.InvalidSignal` for SIGKILL or
+    /// SIGSTOP (which cannot be caught).
+    pub fn register(sig: Signal) !SignalFlag {
+        const id = try std.sys.host_signal_register_flag(sig.raw());
+        return SignalFlag{ .signal = sig, .id = id };
+    }
+
+    /// A simple boolean flag that is set atomically when a signal fires.
+    pub const SignalFlag = struct {
+        signal: Signal,
+        id: u64,
+
+        /// Check whether the signal has been received.
+        pub fn isSet(self: SignalFlag) bool {
+            return std.sys.host_signal_flag_check(self.id);
+        }
+
+        /// Block until the signal is received (busy-waits with a small sleep).
+        pub fn wait(self: SignalFlag) void {
+            while (!self.isSet()) {
+                std.time.sleep(10 * std.time.ns_per_ms);
+            }
+        }
+
+        /// Unregister this signal flag.
+        pub fn unregister(self: SignalFlag) void {
+            _ = std.sys.host_signal_unregister(self.id) catch {};
+        }
+    };
+};
+
+// ── Iterator-based handler (signal-hook::iterator) ──────────────────────────
+
+/// A signal-handler namespace for stream/iterator-style consumption.
+///
+/// This mirrors `signal_hook::iterator`. Incoming signals are buffered in a
+/// channel and can be consumed one at a time.
+pub const iterator = struct {
+    /// Register a signal and return a `SignalReceiver` that yields signal
+    /// numbers as they arrive.
+    ///
+    /// ```
+    /// const recv = try signal_hook.iterator.register(.sigint);
+    ///
+    /// // wait for one SIGINT
+    /// const sig = recv.next();
+    /// std.log.info("received signal {s}", .{@tagName(sig)});
+    /// ```
+    pub fn register(sig: Signal) !SignalReceiver {
+        const id = try std.sys.host_signal_register_channel(sig.raw());
+        return SignalReceiver{ .id = id };
+    }
+
+    /// A receiver that reads signals from an internal channel.
+    pub const SignalReceiver = struct {
+        id: u64,
+
+        /// Block until the next signal arrives and return it.
+        pub fn next(self: SignalReceiver) Signal {
+            const raw = std.sys.host_signal_channel_recv(self.id);
+            return @enumFromInt(raw);
+        }
+
+        /// Try to receive a signal without blocking. Returns `null` if none
+        /// are pending.
+        pub fn tryNext(self: SignalReceiver) ?Signal {
+            if (std.sys.host_signal_channel_try_recv(self.id)) |raw| {
+                return @enumFromInt(raw);
+            } else {
+                return null;
+            }
+        }
+
+        /// Unregister this signal receiver.
+        pub fn unregister(self: SignalReceiver) void {
+            _ = std.sys.host_signal_unregister(self.id) catch {};
+        }
+    };
+};
+
+// ── Convenience ─────────────────────────────────────────────────────────────
+
+/// Register a one-shot handler that sets a flag on signal receipt.
+///
+/// Returns a `SignalHandlerId` that can be used to unregister later.
+/// This is the simplest way to handle Ctrl+C (SIGINT) or SIGTERM.
+pub fn registerFlag(sig: Signal) !SignalHandlerId {
+    const id = try std.sys.host_signal_register_flag(sig.raw());
+    return SignalHandlerId{ .id = id };
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────
+
+test "signal flag round-trip" {
+    if (!std.builtin.os.have_signals) return error.Skip;
+
+    // SIGUSR1 is safe to test
+    const f = try flag.register(.sigusr1);
+    defer f.unregister();
+
+    try std.testing.assert(!f.isSet());
+}
+
+test "signal names" {
+    try std.testing.assertEqualStrings("int", Signal.sigint.name());
+    try std.testing.assertEqualStrings("term", Signal.sigterm.name());
+    try std.testing.assertEqualStrings("hup", Signal.sighup.name());
+}
